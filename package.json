@@ -1,0 +1,24 @@
+{
+  "name": "ghusage",
+  "version": "1.0.0",
+  "description": "CLI for downloading GitHub Copilot usage metrics reports.",
+  "type": "module",
+  "bin": {
+    "ghusage": "./src/index.js"
+  },
+  "scripts": {
+    "start": "node ./src/index.js",
+    "check": "node --check ./src/index.js"
+  },
+  "engines": {
+    "node": ">=18"
+  },
+  "keywords": [
+    "github",
+    "copilot",
+    "metrics",
+    "reports",
+    "cli"
+  ],
+  "license": "MIT"
+}
