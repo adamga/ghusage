@@ -2,13 +2,19 @@
   "name": "ghusage",
   "version": "1.0.0",
   "description": "CLI for downloading GitHub Copilot usage metrics reports.",
-  "type": "module",
   "bin": {
     "ghusage": "./src/index.js"
   },
   "scripts": {
     "start": "node ./src/index.js",
-    "check": "node --check ./src/index.js"
+    "check": "node --check ./src/index.js",
+    "build:exe": "pkg . --targets node20-win-x64 --output dist/ghusage.exe"
+  },
+  "pkg": {
+    "scripts": [
+      "src/index.js"
+    ],
+    "outputPath": "dist"
   },
   "engines": {
     "node": ">=18"
@@ -20,5 +26,8 @@
     "reports",
     "cli"
   ],
+  "devDependencies": {
+    "@yao-pkg/pkg": "6.6.0"
+  },
   "license": "MIT"
 }

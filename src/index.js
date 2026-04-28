@@ -1,15 +1,12 @@
 #!/usr/bin/env node
 
-import { mkdir, writeFile } from 'node:fs/promises';
-import path from 'node:path';
-import { fileURLToPath } from 'node:url';
+const { mkdir, writeFile } = require('node:fs/promises');
+const path = require('node:path');
 
-const DEFAULT_ENDPOINT = 'https://api.github.com/enterprises/canadadas/copilot/metrics/reports/';
+const DEFAULT_API_BASE = 'https://api.github.com';
 const DEFAULT_API_VERSION = '2022-11-28';
 const USER_AGENT = 'ghusage-cli';
 
-const __filename = fileURLToPath(import.meta.url);
-const __dirname = path.dirname(__filename);
 const PROJECT_ROOT = path.resolve(__dirname, '..');
 
 function usage() {
@@ -19,13 +16,17 @@ function usage() {
 
 Required:
   -days, --days <number>        Number of complete days to download, ending yesterday by default.
+  --ent <enterprise>            GitHub Enterprise Cloud enterprise slug.
+  --org <organization>          GitHub organization name.
+  --ghe <enterprise>            GHE.com enterprise/subdomain name. Uses api.<enterprise>.ghe.com.
+
+Choose exactly one of --ent, --org, --ghe, or --endpoint.
 
 Options:
-  --endpoint <url>              Reports endpoint base URL.
-                                Default: ${DEFAULT_ENDPOINT}
+  --endpoint <url>              Advanced: full reports endpoint base URL override.
   --token <token>               GitHub token. Prefer GITHUB_TOKEN or GH_TOKEN instead.
   --output <dir>                Output directory. Default: ./reports
-  --report <type>               enterprise, users, or both. Default: enterprise
+  --report <type>               aggregate, enterprise, organization, users, or both. Default: aggregate
   --end-date <YYYY-MM-DD>       Last report day to request. Default: yesterday in UTC
   --api-version <version>       GitHub REST API version header. Default: ${DEFAULT_API_VERSION}
   --debug                       Print token-safe request, response, and download details.
@@ -33,18 +34,21 @@ Options:
   -h, --help                    Show this help.
 
 Examples:
-  GITHUB_TOKEN=ghp_xxx ghusage --days 7
-  GITHUB_TOKEN=ghp_xxx node ./src/index.js -days 30 --report both --output ./reports
-  ghusage --days 1 --end-date 2026-04-27 --dry-run
+  GITHUB_TOKEN=ghp_xxx ghusage --ent canadadas --days 7
+  GITHUB_TOKEN=ghp_xxx node ./src/index.js --org my-org -days 30 --report both --output ./reports
+  ghusage --ghe canadadas --days 1 --end-date 2026-04-27 --dry-run
 `;
 }
 
 function parseArgs(argv) {
   const options = {
-    endpoint: DEFAULT_ENDPOINT,
+    endpoint: '',
+    ent: '',
+    org: '',
+    ghe: '',
     token: process.env.GITHUB_TOKEN || process.env.GH_TOKEN || '',
     output: path.join(PROJECT_ROOT, 'reports'),
-    report: 'enterprise',
+    report: 'aggregate',
     endDate: previousUtcDate(new Date()),
     apiVersion: DEFAULT_API_VERSION,
     debug: process.env.GHUSAGE_DEBUG === '1' || process.env.GHUSAGE_DEBUG === 'true',
@@ -67,6 +71,18 @@ function parseArgs(argv) {
         break;
       case '--endpoint':
         options.endpoint = readValue(argv, index, arg);
+        index += 1;
+        break;
+      case '--ent':
+        options.ent = readValue(argv, index, arg);
+        index += 1;
+        break;
+      case '--org':
+        options.org = readValue(argv, index, arg);
+        index += 1;
+        break;
+      case '--ghe':
+        options.ghe = readValue(argv, index, arg);
         index += 1;
         break;
       case '--token':
@@ -128,8 +144,13 @@ function validateOptions(options) {
   }
   options.days = days;
 
-  if (!['enterprise', 'users', 'both'].includes(options.report)) {
-    throw usageError('--report must be enterprise, users, or both.');
+  const targetCount = [options.endpoint, options.ent, options.org, options.ghe].filter(Boolean).length;
+  if (targetCount !== 1) {
+    throw usageError('Choose exactly one of --ent, --org, --ghe, or --endpoint.');
+  }
+
+  if (!['aggregate', 'enterprise', 'organization', 'users', 'both'].includes(options.report)) {
+    throw usageError('--report must be aggregate, enterprise, organization, users, or both.');
   }
 
   if (!isIsoDate(options.endDate)) {
@@ -141,7 +162,9 @@ function validateOptions(options) {
   }
 
   try {
-    new URL(options.endpoint);
+    if (options.endpoint) {
+      new URL(options.endpoint);
+    }
   } catch {
     throw usageError('--endpoint must be a valid URL.');
   }
@@ -166,9 +189,14 @@ function toIsoDate(date) {
 
 function getReportKinds(report) {
   if (report === 'both') {
-    return ['enterprise', 'users'];
+    return ['aggregate', 'users'];
   }
-  return [report];
+
+  if (report === 'users') {
+    return ['users'];
+  }
+
+  return ['aggregate'];
 }
 
 function getDateRange(endDate, days) {
@@ -183,9 +211,58 @@ function getDateRange(endDate, days) {
   return dates;
 }
 
-function buildMetadataUrl(endpoint, kind, day) {
-  const base = endpoint.endsWith('/') ? endpoint : `${endpoint}/`;
-  const reportPath = kind === 'enterprise' ? 'enterprise-1-day' : 'users-1-day';
+function getTarget(options) {
+  if (options.endpoint) {
+    return {
+      type: 'endpoint',
+      name: 'custom',
+      reportsBaseUrl: options.endpoint
+    };
+  }
+
+  if (options.org) {
+    return {
+      type: 'organization',
+      name: options.org,
+      reportsBaseUrl: `${DEFAULT_API_BASE}/orgs/${encodeURIComponent(options.org)}/copilot/metrics/reports/`
+    };
+  }
+
+  if (options.ghe) {
+    return {
+      type: 'ghe-enterprise',
+      name: options.ghe,
+      reportsBaseUrl: `https://api.${options.ghe}.ghe.com/enterprises/${encodeURIComponent(options.ghe)}/copilot/metrics/reports/`
+    };
+  }
+
+  return {
+    type: 'enterprise',
+    name: options.ent,
+    reportsBaseUrl: `${DEFAULT_API_BASE}/enterprises/${encodeURIComponent(options.ent)}/copilot/metrics/reports/`
+  };
+}
+
+function getAggregateReportPath(target, report) {
+  if (target.type === 'organization' || report === 'organization') {
+    return 'organization-1-day';
+  }
+
+  return 'enterprise-1-day';
+}
+
+function getKindLabel(target, kind) {
+  if (kind === 'users') {
+    return 'users';
+  }
+
+  return target.type === 'organization' ? 'organization' : 'enterprise';
+}
+
+function buildMetadataUrl(options, kind, day) {
+  const target = getTarget(options);
+  const base = target.reportsBaseUrl.endsWith('/') ? target.reportsBaseUrl : `${target.reportsBaseUrl}/`;
+  const reportPath = kind === 'users' ? 'users-1-day' : getAggregateReportPath(target, options.report);
   const url = new URL(reportPath, base);
   url.searchParams.set('day', day);
   return url;
@@ -246,14 +323,20 @@ function truncate(value, maxLength = 2000) {
 
 function buildGitHubApiError(response, url, body) {
   const hints = [];
+  const isOrgRequest = url.pathname.startsWith('/orgs/');
 
   if (response.status === 403) {
-    hints.push('For enterprise Copilot metrics, use a classic PAT with read:enterprise or manage_billing:copilot if your enterprise allows classic PATs, or use a GitHub App token with Enterprise Copilot metrics: read. Fine-grained personal access tokens are not listed as supported for this enterprise endpoint.');
-    hints.push('Also confirm your account can view enterprise Copilot metrics and that the enterprise Copilot usage metrics policy is enabled.');
+    if (isOrgRequest) {
+      hints.push('For organization Copilot metrics, use a token with Organization Copilot metrics: read, or a classic PAT with read:org where applicable.');
+      hints.push('Also confirm your account can view Copilot metrics for the organization.');
+    } else {
+      hints.push('For enterprise Copilot metrics, use a classic PAT with read:enterprise or manage_billing:copilot if your enterprise allows classic PATs, or use a GitHub App token with Enterprise Copilot metrics: read. Fine-grained personal access tokens are not listed as supported for this enterprise endpoint.');
+      hints.push('Also confirm your account can view enterprise Copilot metrics and that the enterprise Copilot usage metrics policy is enabled.');
+    }
   }
 
   if (response.status === 404) {
-    hints.push('Check the enterprise slug in --endpoint and confirm the token has access to that enterprise.');
+    hints.push('Check the --ent, --org, --ghe, or --endpoint value and confirm the token has access to that target.');
   }
 
   const suffix = hints.length > 0 ? `\n\nHints:\n- ${hints.join('\n- ')}` : '';
@@ -345,8 +428,9 @@ function sanitizeFileName(value) {
 async function downloadReports(options) {
   const dates = getDateRange(options.endDate, options.days);
   const kinds = getReportKinds(options.report);
+  const target = getTarget(options);
   const manifest = {
-    endpoint: options.endpoint,
+    target,
     requestedDays: options.days,
     reportTypes: kinds,
     startDate: dates[0],
@@ -356,7 +440,7 @@ async function downloadReports(options) {
   };
 
   debugLog(options, 'Run configuration', {
-    endpoint: options.endpoint,
+    target,
     output: options.output,
     reportTypes: kinds,
     startDate: dates[0],
@@ -370,7 +454,7 @@ async function downloadReports(options) {
   if (options.dryRun) {
     for (const day of dates) {
       for (const kind of kinds) {
-        console.log(buildMetadataUrl(options.endpoint, kind, day).toString());
+        console.log(buildMetadataUrl(options, kind, day).toString());
       }
     }
     return manifest;
@@ -380,30 +464,31 @@ async function downloadReports(options) {
 
   for (const day of dates) {
     for (const kind of kinds) {
-      const metadataUrl = buildMetadataUrl(options.endpoint, kind, day);
-      console.log(`Requesting ${kind} report links for ${day}`);
+      const metadataUrl = buildMetadataUrl(options, kind, day);
+      const kindLabel = getKindLabel(target, kind);
+      console.log(`Requesting ${kindLabel} report links for ${day}`);
       const metadata = await fetchJson(metadataUrl, options);
       const links = Array.isArray(metadata.download_links) ? metadata.download_links : [];
       debugLog(options, 'Download links returned', {
         day,
-        kind,
+        kind: kindLabel,
         count: links.length,
         links
       });
 
       if (links.length === 0) {
-        console.log(`No download links returned for ${kind} ${day}`);
+        console.log(`No download links returned for ${kindLabel} ${day}`);
         debugLog(options, 'Full metadata body with no links', metadata);
       }
 
       for (const [index, downloadUrl] of links.entries()) {
-        const fileName = chooseFileName(downloadUrl, kind, day, index);
+        const fileName = chooseFileName(downloadUrl, kindLabel, day, index);
         const destination = path.join(options.output, fileName);
         const bytes = await downloadFile(downloadUrl, destination, options);
         console.log(`Downloaded ${path.relative(process.cwd(), destination)} (${bytes} bytes)`);
         manifest.reports.push({
           day,
-          kind,
+          kind: kindLabel,
           source: downloadUrl,
           file: destination,
           bytes
